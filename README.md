@@ -1,67 +1,86 @@
-# v1.0 - Single-Lift Baseline
+# v2.0 - Single Lift with Hall Calls
 
 ELEC2645 Embedded Systems Project - Unit 2 (Individual Project)
-Development Diary 1 snapshot, 23 November 2026.
+Date: 6 December 2026.
 
-This is the first working version of the lift system: **one lift**, thirteen
-floors, destination buttons only.  It exists to prove the motion model, the
-door timing and the six-state FSM before hall calls and a second lift are
-introduced in v2.0.
+This is the intermediate release between V1.5 and the twin-lift project.
+It keeps **one car** but adds **hall calls with an origin floor and an UP
+or DOWN direction**, so the simulation can represent a dormitory with
+both up and down demand.  The earlier twin-lift build is now the future
+V3 and lives in `../v3`.
+
+No fault module and no automated tests are included in this build.
+
+## Features
+
+| Feature | V2 |
+|---|---|
+| Lifts | 1 |
+| Floors | 13 |
+| Hall calls | origin floor + UP/DOWN |
+| Cabin calls | destination floor |
+| Motion | five-state FSM, direction-aware stops, LOOK/SCAN |
+| Log | `v2_session.log` |
+| Fault handling | not modelled |
+| Automated tests | not included |
+
+## Modules
+
+```
+src/lift.h/.c     five-state FSM + request queue
+src/system.h      session type (clock, statistics, served log)
+src/ui.h/.c       menu, validation, status and text log
+src/main.c        session operations and menu wiring
+```
+
+The lift module contains no I/O.  With one car there is no dispatch
+decision; every request is queued on that car, and the FSM decides when
+to stop based on direction.
 
 ## Build and run
 
 ```sh
-make            # builds ./v1_lift
-./v1_lift       # interactive menu; writes v1_session.log
-make test       # builds and runs the FSM unit tests
+make
+./v2_lift
 ```
 
-The code is C99 with no dynamic allocation and no platform-specific calls.
+On Windows without `make`:
 
-## What is implemented
+```powershell
+gcc -Wall -Wextra -Isrc src/lift.c src/ui.c src/main.c -o v2_lift.exe
+.\v2_lift.exe
+```
 
-| Feature | v1.0 status |
+## Mixed up/down scenario
+
+`scenarios/mixed_up_down.txt` feeds ten hall calls:
+
+- UP at 1, 3, 5, 7, 9;
+- DOWN at 12, 10, 8, 6, 4.
+
+```powershell
+.\v2_lift.exe < scenarios\mixed_up_down.txt
+```
+
+Observed over 240 s:
+
+| Metric | V2 single lift |
 |---|---|
-| 13 floors, 2 s per floor | yes |
-| Doors 3 s open / 1 s close | yes |
-| Six-state FSM (incl. emergency) | yes |
-| Destination queue, capacity 16 | yes |
-| LOOK/SCAN direction keeping | yes |
-| Menu with validated integer input | yes |
-| Plain-text session trace | yes, `v1_session.log` |
-| Hall calls, direction buttons | deferred to v2.0 |
-| Two lifts and cooperative dispatch | deferred to v2.0 |
+| Calls served | 10 / 10 |
+| Average wait | 38.0 s |
+| Worst wait | 75 s |
+| Route | 1 up to 9, then 12 down to 4 |
 
-## File layout
+The car serves the five UP calls on one upward sweep, then the five DOWN
+calls on the return sweep.  This is correct LOOK behaviour, but the waits
+are long because one car cannot be in two places at once.  The twin-lift
+V3, using nearest-car dispatch on the same calls, averages 18.0 s.
+
+## Menu
 
 ```
-src/lift.h        constants, enums, Lift struct, public API
-src/lift.c        FSM and fixed-size request queue (no I/O)
-src/main.c        menu, input validation, event printing, text log
-tests/test_lift.c seven test groups, console-free
-Makefile          build / test / clean
+1 hall call  2 cabin call  3 advance  4 status  0 exit
 ```
 
-The split matters: `lift.c` never calls `printf` or `scanf`, so the tests
-link it directly and drive it with explicit ticks.
-
-## Time model
-
-| Parameter | Value |
-|---|---|
-| Tick | 1 simulated second |
-| Travel | 2 ticks per floor |
-| Door open | 3 ticks |
-| Door close | 1 tick |
-| Queue | 16 destinations |
-| Floors | 1-13 |
-
-A request created at tick `t` and served when the doors open at tick `T`
-records a wait of `T - t` seconds.
-
-## Next version (v2.0)
-
-- split the console and logging into `ui.c` / `file_io.c`;
-- add hall calls with UP/DOWN direction;
-- run two lifts with a nearest-car scheduler;
-- compare single-lift and twin-lift waiting times.
+Cabin calls are single-lift destinations; they model a passenger already
+inside the car selecting a floor.
