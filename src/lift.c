@@ -1,251 +1,190 @@
-/**
+﻿/**
  * @file    lift.c
- * @brief   Six-state finite-state machine for the v1.0 single lift.
- *
- * ELEC2645 Embedded Systems Project - Unit 2 (Individual Project)
- * Development version 1.0, 23 November 2026.
- *
- * Design notes
- * ------------
- * - One call to lift_step() advances the simulation by one second.
- * - Requests are destination buttons only; there are no hall calls yet.
- * - The car keeps its direction while work remains ahead and reverses at
- *   the end of a sweep, producing simple LOOK/SCAN behaviour.
- * - No printf, scanf, malloc or global state appears in this file, which
- *   is what allows tests/test_lift.c to link the FSM directly.
+ * @brief   Five-state FSM for one lift in V3 (no fault path).
  */
 #include "lift.h"
 
 #include <stddef.h>
 
-/* ------------------------------------------------------------------ */
-/* Internal helpers                                                   */
-/* ------------------------------------------------------------------ */
-
-static int clamp_floor(int floor)
-{
-    if (floor < FLOOR_MIN) {
-        return FLOOR_MIN;
-    }
-    if (floor > FLOOR_MAX) {
-        return FLOOR_MAX;
-    }
-    return floor;
-}
-
-static bool has_work_above(const Lift *lift)
+static bool work_ahead(const Lift *lift, int sign)
 {
     int i;
 
-    for (i = 0; i < lift->request_count; i++) {
-        if (lift->requests[i].floor > lift->current_floor) {
+    for (i = 0; i < lift->count; i++) {
+        int delta = lift->queue[i].floor - lift->current_floor;
+
+        if (delta * sign > 0) {
             return true;
         }
     }
     return false;
 }
 
-static bool has_work_below(const Lift *lift)
+static bool request_matches(const Lift *lift, const Request *request)
 {
-    int i;
-
-    for (i = 0; i < lift->request_count; i++) {
-        if (lift->requests[i].floor < lift->current_floor) {
-            return true;
-        }
+    if (request->floor != lift->current_floor) {
+        return false;
     }
-    return false;
+    if (request->type == REQ_CABIN) {
+        return true;
+    }
+    if (lift->direction == DIR_UP) {
+        return request->type == REQ_HALL_UP || !work_ahead(lift, 1);
+    }
+    if (lift->direction == DIR_DOWN) {
+        return request->type == REQ_HALL_DOWN || !work_ahead(lift, -1);
+    }
+    return true; /* idle: accept either direction at this floor */
 }
 
 static bool has_request_here(const Lift *lift)
 {
     int i;
 
-    for (i = 0; i < lift->request_count; i++) {
-        if (lift->requests[i].floor == lift->current_floor) {
+    for (i = 0; i < lift->count; i++) {
+        if (lift->queue[i].floor == lift->current_floor) {
             return true;
         }
     }
     return false;
 }
 
-static int lowest_request_above(const Lift *lift)
+static bool has_servable_here(const Lift *lift)
 {
-    int best = 0;
     int i;
 
-    for (i = 0; i < lift->request_count; i++) {
-        int floor = lift->requests[i].floor;
-
-        if (floor > lift->current_floor && (best == 0 || floor < best)) {
-            best = floor;
+    for (i = 0; i < lift->count; i++) {
+        if (request_matches(lift, &lift->queue[i])) {
+            return true;
         }
     }
-    return best;
+    return false;
 }
 
-static int highest_request_below(const Lift *lift)
+static int serve_here(Lift *lift, ServedBatch *served)
 {
-    int best = 0;
-    int i;
-
-    for (i = 0; i < lift->request_count; i++) {
-        int floor = lift->requests[i].floor;
-
-        if (floor < lift->current_floor && floor > best) {
-            best = floor;
-        }
-    }
-    return best;
-}
-
-/**
- * @brief Pick the next direction and target, keeping the current sweep.
- *
- * @param turned  Set to true when the direction was reversed.
- * @return false when no request remains.
- */
-static bool select_target(Lift *lift, bool *turned)
-{
-    bool above = has_work_above(lift);
-    bool below = has_work_below(lift);
-    LiftDirection desired = lift->direction;
-
-    if (!above && !below) {
-        return false;
-    }
-    if (desired == DIR_UP && !above) {
-        desired = DIR_DOWN;
-    } else if (desired == DIR_DOWN && !below) {
-        desired = DIR_UP;
-    } else if (desired == DIR_NONE) {
-        desired = above ? DIR_UP : DIR_DOWN;
-    }
-
-    if (turned != NULL) {
-        *turned = (lift->direction != DIR_NONE) &&
-                  (lift->direction != desired);
-    }
-    lift->direction = desired;
-    lift->target_floor = (desired == DIR_UP) ? lowest_request_above(lift)
-                                             : highest_request_below(lift);
-    return true;
-}
-
-/**
- * @brief Remove every request at the current floor and account for it.
- *
- * @return Number of requests served.
- */
-static int serve_current_floor(Lift *lift)
-{
-    int served = 0;
+    int n = 0;
     int i = 0;
 
-    while (i < lift->request_count) {
-        if (lift->requests[i].floor == lift->current_floor) {
-            unsigned long wait = lift->clock - lift->requests[i].created_tick;
-            int j;
-
-            lift->last_served_floor = lift->current_floor;
-            lift->last_wait_ticks = wait;
-            lift->served_count++;
-            lift->total_wait_ticks += wait;
-
-            for (j = i; j < lift->request_count - 1; j++) {
-                lift->requests[j] = lift->requests[j + 1];
+    while (i < lift->count) {
+        if (request_matches(lift, &lift->queue[i])) {
+            if (served->count < LIFT_QUEUE_CAP) {
+                served->items[served->count++] = lift->queue[i];
             }
-            lift->request_count--;
-            served++;
+            {
+                int j;
+                for (j = i; j < lift->count - 1; j++) {
+                    lift->queue[j] = lift->queue[j + 1];
+                }
+            }
+            lift->count--;
+            n++;
         } else {
             i++;
         }
     }
-
-    if (served > 0) {
-        lift->stops++;
-    }
-    return served;
+    return n;
 }
 
-/** @brief Enter DOOR_OPEN and serve the current floor. */
-static LiftEventMask open_doors(Lift *lift)
+static LiftEventMask open_doors(Lift *lift, ServedBatch *served)
 {
     LiftEventMask events = LIFT_EV_DOORS_OPENED;
 
     lift->state = LIFT_DOOR_OPEN;
     lift->door_timer = DOOR_OPEN_TICKS;
     lift->move_progress = 0;
-
-    if (serve_current_floor(lift) > 0) {
+    if (serve_here(lift, served) > 0) {
         events |= LIFT_EV_SERVED;
     }
     return events;
 }
 
-/**
- * @brief Start travelling towards the nearest request in the chosen sweep.
- *
- * If no request remains the lift returns to IDLE instead.
- */
 static LiftEventMask start_moving(Lift *lift)
 {
-    bool turned = false;
+    bool up = work_ahead(lift, 1);
+    bool down = work_ahead(lift, -1);
+    Direction desired = lift->direction;
+    bool turned;
+    int i;
+    int best = 0;
 
-    if (!select_target(lift, &turned)) {
+    if (!up && !down) {
         lift->state = LIFT_IDLE;
         lift->direction = DIR_NONE;
         lift->target_floor = 0;
         lift->move_progress = 0;
         return LIFT_EV_NONE;
     }
+    if (desired == DIR_UP && !up) {
+        desired = DIR_DOWN;
+    } else if (desired == DIR_DOWN && !down) {
+        desired = DIR_UP;
+    } else if (desired == DIR_NONE) {
+        desired = up ? DIR_UP : DIR_DOWN;
+    }
+    turned = lift->direction != DIR_NONE && lift->direction != desired;
+    lift->direction = desired;
 
-    lift->state = (lift->direction == DIR_UP) ? LIFT_MOVING_UP
-                                              : LIFT_MOVING_DOWN;
+    for (i = 0; i < lift->count; i++) {
+        int floor = lift->queue[i].floor;
+
+        if (desired == DIR_UP && floor > lift->current_floor &&
+            (best == 0 || floor < best)) {
+            best = floor;
+        }
+        if (desired == DIR_DOWN && floor < lift->current_floor &&
+            floor > best) {
+            best = floor;
+        }
+    }
+    lift->target_floor = best;
+    lift->state = (desired == DIR_UP) ? LIFT_MOVING_UP : LIFT_MOVING_DOWN;
     lift->move_progress = 0;
     return turned ? LIFT_EV_TURNED : LIFT_EV_NONE;
 }
 
-/* ------------------------------------------------------------------ */
-/* Per-state step functions                                           */
-/* ------------------------------------------------------------------ */
-
-static LiftEventMask step_idle(Lift *lift)
+static LiftEventMask step_idle(Lift *lift, ServedBatch *served)
 {
-    if (lift->request_count == 0) {
+    int i;
+
+    if (lift->count == 0) {
         lift->direction = DIR_NONE;
         lift->target_floor = 0;
         return LIFT_EV_NONE;
     }
     if (has_request_here(lift)) {
-        return open_doors(lift);
+        if (lift->direction == DIR_NONE) {
+            for (i = 0; i < lift->count; i++) {
+                if (lift->queue[i].floor == lift->current_floor &&
+                    lift->queue[i].type != REQ_CABIN) {
+                    lift->direction = lift->queue[i].direction;
+                    break;
+                }
+            }
+        }
+        if (has_servable_here(lift)) {
+            return open_doors(lift, served);
+        }
     }
     return start_moving(lift);
 }
 
-static LiftEventMask step_moving(Lift *lift)
+static LiftEventMask step_moving(Lift *lift, ServedBatch *served)
 {
     LiftEventMask events = LIFT_EV_NONE;
     int delta;
 
-    lift->move_progress++;
-    if (lift->move_progress < TICKS_PER_FLOOR) {
+    if (++lift->move_progress < TICKS_PER_FLOOR) {
         return LIFT_EV_NONE;
     }
-
-    /* One whole floor has been travelled. */
     lift->move_progress = 0;
     delta = (lift->state == LIFT_MOVING_UP) ? 1 : -1;
     lift->current_floor += delta;
-    lift->floors_travelled++;
     events |= LIFT_EV_ARRIVED;
 
-    if (has_request_here(lift)) {
-        events |= open_doors(lift);
-        return events;
+    if (has_servable_here(lift)) {
+        return events | open_doors(lift, served);
     }
-
-    /* At the top or bottom there is no further floor to move to. */
     if ((delta > 0 && lift->current_floor >= FLOOR_MAX) ||
         (delta < 0 && lift->current_floor <= FLOOR_MIN)) {
         events |= start_moving(lift);
@@ -253,159 +192,100 @@ static LiftEventMask step_moving(Lift *lift)
     return events;
 }
 
-static LiftEventMask step_door_open(Lift *lift)
+static LiftEventMask step_open(Lift *lift)
 {
-    if (lift->door_timer > 0) {
-        lift->door_timer--;
-    }
-    if (lift->door_timer == 0) {
+    if (--lift->door_timer <= 0) {
         lift->state = LIFT_DOOR_CLOSING;
         lift->door_timer = DOOR_CLOSE_TICKS;
     }
     return LIFT_EV_NONE;
 }
 
-static LiftEventMask step_door_closing(Lift *lift)
+static LiftEventMask step_close(Lift *lift, ServedBatch *served)
 {
     LiftEventMask events = LIFT_EV_DOORS_CLOSED;
 
-    if (lift->door_timer > 0) {
-        lift->door_timer--;
-    }
-    if (lift->door_timer > 0) {
+    if (--lift->door_timer > 0) {
         return LIFT_EV_NONE;
     }
-
-    if (lift->request_count == 0) {
+    if (lift->count == 0) {
         lift->state = LIFT_IDLE;
         lift->direction = DIR_NONE;
         lift->target_floor = 0;
         lift->move_progress = 0;
         return events;
     }
-    if (has_request_here(lift)) {
-        events |= open_doors(lift);
-        return events;
+    if (has_servable_here(lift)) {
+        return events | open_doors(lift, served);
     }
-    events |= start_moving(lift);
-    return events;
+    return events | start_moving(lift);
 }
 
-/* ------------------------------------------------------------------ */
-/* Public API                                                         */
-/* ------------------------------------------------------------------ */
-
-void lift_init(Lift *lift, int start_floor)
+void lift_init(Lift *lift, int id, int start_floor)
 {
     if (lift == NULL) {
         return;
     }
+    lift->id = id;
     lift->state = LIFT_IDLE;
     lift->direction = DIR_NONE;
-    lift->current_floor = clamp_floor(start_floor);
+    lift->current_floor = start_floor < FLOOR_MIN ? FLOOR_MIN
+                        : start_floor > FLOOR_MAX ? FLOOR_MAX
+                        : start_floor;
     lift->target_floor = 0;
     lift->move_progress = 0;
     lift->door_timer = 0;
-    lift->request_count = 0;
-    lift->clock = 0UL;
-    lift->served_count = 0UL;
-    lift->total_wait_ticks = 0UL;
-    lift->floors_travelled = 0UL;
-    lift->stops = 0UL;
-    lift->last_served_floor = 0;
-    lift->last_wait_ticks = 0UL;
+    lift->count = 0;
 }
 
-LiftEventMask lift_step(Lift *lift)
+LiftEventMask lift_step(Lift *lift, ServedBatch *served)
 {
-    if (lift == NULL) {
+    if (lift == NULL || served == NULL) {
         return LIFT_EV_NONE;
     }
-
-    lift->clock++;
-
     switch (lift->state) {
-    case LIFT_IDLE:
-        return step_idle(lift);
+    case LIFT_IDLE:         return step_idle(lift, served);
     case LIFT_MOVING_UP:
-    case LIFT_MOVING_DOWN:
-        return step_moving(lift);
-    case LIFT_DOOR_OPEN:
-        return step_door_open(lift);
-    case LIFT_DOOR_CLOSING:
-        return step_door_closing(lift);
-    case LIFT_EMERGENCY:
-        return LIFT_EV_NONE;
-    default:
-        return LIFT_EV_NONE;
+    case LIFT_MOVING_DOWN:  return step_moving(lift, served);
+    case LIFT_DOOR_OPEN:    return step_open(lift);
+    case LIFT_DOOR_CLOSING: return step_close(lift, served);
+    default:                return LIFT_EV_NONE;
     }
 }
 
-bool lift_request(Lift *lift, int floor)
+bool lift_enqueue(Lift *lift, const Request *request)
 {
-    int i;
-
-    if (lift == NULL || floor < FLOOR_MIN || floor > FLOOR_MAX) {
+    if (lift == NULL || request == NULL || lift->count >= LIFT_QUEUE_CAP) {
         return false;
     }
-    if (lift->state == LIFT_EMERGENCY) {
-        return false;
-    }
-    if (lift->request_count >= LIFT_QUEUE_CAP) {
-        return false;
-    }
-    for (i = 0; i < lift->request_count; i++) {
-        if (lift->requests[i].floor == floor) {
-            return false;
-        }
-    }
-
-    lift->requests[lift->request_count].floor = floor;
-    lift->requests[lift->request_count].created_tick = lift->clock;
-    lift->request_count++;
-    return true;
-}
-
-bool lift_trigger_emergency(Lift *lift)
-{
-    if (lift == NULL || lift->state == LIFT_EMERGENCY) {
-        return false;
-    }
-    lift->state = LIFT_EMERGENCY;
-    lift->direction = DIR_NONE;
-    lift->target_floor = 0;
-    lift->move_progress = 0;
-    lift->door_timer = 0;
-    return true;
-}
-
-bool lift_resolve_emergency(Lift *lift)
-{
-    if (lift == NULL || lift->state != LIFT_EMERGENCY) {
-        return false;
-    }
-    lift->state = LIFT_IDLE;
-    lift->direction = DIR_NONE;
-    lift->target_floor = 0;
-    lift->move_progress = 0;
-    lift->door_timer = 0;
+    lift->queue[lift->count++] = *request;
     return true;
 }
 
 int lift_pending(const Lift *lift)
 {
-    return (lift == NULL) ? 0 : lift->request_count;
+    return (lift == NULL) ? 0 : lift->count;
 }
 
-bool lift_has_request(const Lift *lift, int floor)
+bool lift_has_hall(const Lift *lift, int floor, RequestType type)
 {
     int i;
 
-    if (lift == NULL) {
-        return false;
+    for (i = 0; lift != NULL && i < lift->count; i++) {
+        if (lift->queue[i].floor == floor && lift->queue[i].type == type) {
+            return true;
+        }
     }
-    for (i = 0; i < lift->request_count; i++) {
-        if (lift->requests[i].floor == floor) {
+    return false;
+}
+
+bool lift_has_cabin(const Lift *lift, int floor)
+{
+    int i;
+
+    for (i = 0; lift != NULL && i < lift->count; i++) {
+        if (lift->queue[i].floor == floor &&
+            lift->queue[i].type == REQ_CABIN) {
             return true;
         }
     }
@@ -414,23 +294,26 @@ bool lift_has_request(const Lift *lift, int floor)
 
 const char *lift_state_name(LiftState state)
 {
-    switch (state) {
-    case LIFT_IDLE:         return "IDLE";
-    case LIFT_MOVING_UP:    return "MOVING UP";
-    case LIFT_MOVING_DOWN:  return "MOVING DOWN";
-    case LIFT_DOOR_OPEN:    return "DOORS OPEN";
-    case LIFT_DOOR_CLOSING: return "DOORS CLOSING";
-    case LIFT_EMERGENCY:    return "EMERGENCY";
-    default:                return "UNKNOWN";
-    }
+    static const char *names[] = {
+        "IDLE", "MOVING UP", "MOVING DOWN", "DOORS OPEN", "DOORS CLOSING"
+    };
+    return (state >= 0 && state <= LIFT_DOOR_CLOSING) ? names[state]
+                                                      : "UNKNOWN";
 }
 
-const char *lift_direction_name(LiftDirection direction)
+const char *lift_direction_name(Direction direction)
 {
-    switch (direction) {
-    case DIR_UP:   return "UP";
-    case DIR_DOWN: return "DOWN";
-    case DIR_NONE:
-    default:       return "NONE";
+    static const char *names[] = { "NONE", "UP", "DOWN" };
+    return (direction >= DIR_NONE && direction <= DIR_DOWN)
+               ? names[direction] : "UNKNOWN";
+}
+
+const char *request_type_name(RequestType type)
+{
+    switch (type) {
+    case REQ_HALL_UP:   return "UP";
+    case REQ_HALL_DOWN: return "DOWN";
+    case REQ_CABIN:     return "CABIN";
+    default:            return "?";
     }
 }

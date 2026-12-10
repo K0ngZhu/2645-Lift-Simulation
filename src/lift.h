@@ -1,145 +1,84 @@
 /**
  * @file    lift.h
- * @brief   Single-lift controller - version 1.0 (ELEC2645 Unit 2).
+ * @brief   Single-lift FSM for the V3 twin-lift project (10 December 2026).
  *
- * The first milestone deliberately keeps the problem small:
- *   - one lift,
- *   - thirteen floors,
- *   - destination (cabin) buttons only,
- *   - a fixed request queue.
- *
- * The finite state machine lives in lift.c and never performs console or
- * file I/O.  main.c owns the menu, validation and the plain-text trace,
- * so the FSM can be compiled and unit-tested on its own.
- *
- * Time model: one tick is one simulated second.  The caller decides when
- * a tick happens; nothing in this module sleeps or reads the wall clock.
+ * V3 adds a second car and direction-first dispatch on top of V2's
+ * single-lift hall-call model.  The same Lift type is used twice; the
+ * scheduler decides which car takes a hall call.  No fault state is
+ * modelled in V3.
  */
 #ifndef LIFT_H
 #define LIFT_H
 
 #include <stdbool.h>
 
-/* ------------------------------------------------------------------ */
-/* Configuration                                                      */
-/* ------------------------------------------------------------------ */
+#define NUM_LIFTS        2
+#define FLOOR_MIN        1
+#define FLOOR_MAX        13
+#define LIFT_QUEUE_CAP   32
+#define TICKS_PER_FLOOR  2
+#define DOOR_OPEN_TICKS  3
+#define DOOR_CLOSE_TICKS 1
 
-#define FLOOR_MIN        1          /**< Lowest floor.                     */
-#define FLOOR_MAX        13         /**< Highest floor.                    */
-#define LIFT_QUEUE_CAP   16         /**< Destination slots (no malloc).    */
+typedef enum { DIR_NONE = 0, DIR_UP, DIR_DOWN } Direction;
 
-#define TICKS_PER_FLOOR  2          /**< Seconds to travel one floor.      */
-#define DOOR_OPEN_TICKS  3          /**< Seconds the doors stay open.      */
-#define DOOR_CLOSE_TICKS 1          /**< Seconds needed to close.          */
-
-/* ------------------------------------------------------------------ */
-/* Types                                                              */
-/* ------------------------------------------------------------------ */
-
-/** @brief Six states of the lift. */
 typedef enum {
-    LIFT_IDLE = 0,      /**< Standing still, doors closed.                */
-    LIFT_MOVING_UP,     /**< Travelling upwards.                          */
-    LIFT_MOVING_DOWN,   /**< Travelling downwards.                        */
-    LIFT_DOOR_OPEN,     /**< Stopped, doors held open.                    */
-    LIFT_DOOR_CLOSING,  /**< Stopped, doors closing.                      */
-    LIFT_EMERGENCY      /**< Fault latched: no motion, no door movement.  */
+    LIFT_IDLE = 0,
+    LIFT_MOVING_UP,
+    LIFT_MOVING_DOWN,
+    LIFT_DOOR_OPEN,
+    LIFT_DOOR_CLOSING
 } LiftState;
 
-/** @brief Travel direction. */
-typedef enum {
-    DIR_NONE = 0,
-    DIR_UP,
-    DIR_DOWN
-} LiftDirection;
+typedef enum { REQ_HALL_UP = 0, REQ_HALL_DOWN, REQ_CABIN } RequestType;
 
-/**
- * @brief Bits describing what happened during one lift_step().
- *
- * Several bits may be set in the same tick, for example an arrival that
- * immediately opens the doors and serves the request.
- */
-typedef enum {
-    LIFT_EV_NONE          = 0u,
-    LIFT_EV_ARRIVED       = 1u << 0,  /**< Reached a new floor.            */
-    LIFT_EV_DOORS_OPENED  = 1u << 1,  /**< Doors began to open.            */
-    LIFT_EV_DOORS_CLOSED  = 1u << 2,  /**< Doors finished closing.         */
-    LIFT_EV_SERVED        = 1u << 3,  /**< Request delivered.              */
-    LIFT_EV_TURNED        = 1u << 4,  /**< Travel direction reversed.      */
-    LIFT_EV_EMERGENCY     = 1u << 5,  /**< Fault latched.                  */
-    LIFT_EV_RECOVERED     = 1u << 6   /**< Fault cleared.                  */
-} LiftEvent;
-
-/** @brief Bit mask combining one or more LiftEvent values. */
-typedef unsigned int LiftEventMask;
-
-/** @brief One destination request. */
+/** A hall request carries a direction; a cabin request does not. */
 typedef struct {
-    int           floor;         /**< FLOOR_MIN..FLOOR_MAX.               */
-    unsigned long created_tick;  /**< Tick at which the button was pressed*/
-} LiftRequest;
+    long          id;
+    int           floor;          /**< origin for hall, destination for cabin */
+    RequestType   type;
+    Direction     direction;
+    unsigned long created_tick;
+    int           assigned_lift;
+    unsigned long assigned_tick;
+} Request;
 
-/** @brief Complete state of the lift. */
 typedef struct {
-    LiftState     state;              /**< Current FSM state.              */
-    LiftDirection direction;          /**< Current travel direction.       */
-    int           current_floor;      /**< Floor at / passing.             */
-    int           target_floor;       /**< Next stop, 0 when none.         */
-    int           move_progress;      /**< Ticks towards the next floor.   */
-    int           door_timer;         /**< Ticks left in the door phase.   */
-    LiftRequest   requests[LIFT_QUEUE_CAP]; /**< Destination buttons.      */
-    int           request_count;      /**< Valid entries in requests[].    */
-    unsigned long clock;              /**< Simulated seconds since start.  */
-    unsigned long served_count;       /**< Requests delivered.             */
-    unsigned long total_wait_ticks;   /**< Sum of delivered waiting times. */
-    unsigned long floors_travelled;   /**< Diagnostic: floors moved.       */
-    unsigned long stops;              /**< Diagnostic: passenger stops.    */
-    int           last_served_floor;  /**< Floor of the latest service.    */
-    unsigned long last_wait_ticks;    /**< Wait of the latest service.     */
+    Request items[LIFT_QUEUE_CAP];
+    int     count;
+} ServedBatch;
+
+typedef struct {
+    int           id;
+    LiftState     state;
+    Direction     direction;
+    int           current_floor;
+    int           target_floor;
+    int           move_progress;
+    int           door_timer;
+    Request       queue[LIFT_QUEUE_CAP];
+    int           count;
 } Lift;
 
-/* ------------------------------------------------------------------ */
-/* Lifecycle and commands                                             */
-/* ------------------------------------------------------------------ */
+typedef enum {
+    LIFT_EV_NONE          = 0u,
+    LIFT_EV_ARRIVED       = 1u << 0,
+    LIFT_EV_DOORS_OPENED  = 1u << 1,
+    LIFT_EV_DOORS_CLOSED  = 1u << 2,
+    LIFT_EV_SERVED        = 1u << 3,
+    LIFT_EV_TURNED        = 1u << 4
+} LiftEvent;
 
-/** @brief Initialise a lift at @p start_floor (clamped to the shaft). */
-void lift_init(Lift *lift, int start_floor);
+typedef unsigned int LiftEventMask;
 
-/**
- * @brief Advance the lift by exactly one simulated second.
- *
- * @return Bit mask of LIFT_EV_* values describing the tick.
- */
-LiftEventMask lift_step(Lift *lift);
-
-/**
- * @brief Press a destination button.
- *
- * @return false for a NULL lift, an out-of-range floor, a duplicate
- *         request, a full queue or a lift in emergency.
- */
-bool lift_request(Lift *lift, int floor);
-
-/** @brief Latch a fault; the lift stops at its current floor. */
-bool lift_trigger_emergency(Lift *lift);
-
-/** @brief Clear the fault and return to IDLE. */
-bool lift_resolve_emergency(Lift *lift);
-
-/* ------------------------------------------------------------------ */
-/* Queries                                                            */
-/* ------------------------------------------------------------------ */
-
-/** @brief Number of queued destinations. */
-int lift_pending(const Lift *lift);
-
-/** @brief True when @p floor is already queued. */
-bool lift_has_request(const Lift *lift, int floor);
-
-/** @brief "IDLE" / "MOVING UP" / ... / "EMERGENCY". */
+void        lift_init(Lift *lift, int id, int start_floor);
+LiftEventMask lift_step(Lift *lift, ServedBatch *served);
+bool        lift_enqueue(Lift *lift, const Request *request);
+int         lift_pending(const Lift *lift);
+bool        lift_has_hall(const Lift *lift, int floor, RequestType type);
+bool        lift_has_cabin(const Lift *lift, int floor);
 const char *lift_state_name(LiftState state);
-
-/** @brief "NONE" / "UP" / "DOWN". */
-const char *lift_direction_name(LiftDirection direction);
+const char *lift_direction_name(Direction direction);
+const char *request_type_name(RequestType type);
 
 #endif /* LIFT_H */
