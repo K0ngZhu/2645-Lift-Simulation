@@ -1,6 +1,6 @@
 /**
  * @file    lift.h
- * @brief   Single-lift FSM for the V3 twin-lift project (10 December 2026).
+ * @brief   Single-lift FSM for the V3 twin-lift project (11 December 2026).
  *
  * V3 adds a second car and direction-first dispatch on top of V2's
  * single-lift hall-call model.  The same Lift type is used twice; the
