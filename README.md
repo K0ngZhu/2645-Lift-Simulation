@@ -1,7 +1,7 @@
 # v3.0 - Twin Lift with Direction-First Dispatch
 
 ELEC2645 Embedded Systems Project - Unit 2 (Individual Project)
-Date: 10 December 2026.
+Date: 11 December 2026.
 
 V3 adds a second lift to V2's direction-aware single-lift model and
 introduces a **direction-first** policy.  The scheduler
