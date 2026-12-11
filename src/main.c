@@ -1,6 +1,6 @@
 /**
  * @file    main.c
- * @brief   V3 twin-lift menu (10 December 2026).
+ * @brief   V3 twin-lift menu (11 December 2026).
  */
 #include "scheduler.h"
 #include "ui.h"
